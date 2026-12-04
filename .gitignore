@@ -1,0 +1,6 @@
+_private/
+BRIEF.md
+.env
+*.sqlite
+/memoryctl
+dist/

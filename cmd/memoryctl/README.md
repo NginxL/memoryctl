@@ -1,0 +1,187 @@
+# `memoryctl`
+
+`memoryctl` is a local-first CLI for project memory: it stores the decisions, blockers, tasks and checkpoints of a
+project in PostgreSQL, so coding agents (and people) can load a compact context before working instead of
+rediscovering it.
+
+It runs no server and calls no external service.
+
+## Commands
+
+- `init`: create the `ops_memory` schema (embedded in the binary; `--schema path` applies another file)
+- `vector-init`: optional: add a `pgvector` column (needs the extension; see `schema/README.md`)
+- `context`: load a compact session summary with checkpoint, blockers, decisions, tasks, and optional relevant hits
+- `add`: create a memory item
+- `checkpoint`: create a session checkpoint quickly
+- `decision`: record a durable decision quickly
+- `blocker`: record a blocker quickly
+- `task`: record a task quickly
+- `note`: record a general note quickly
+- `list`: list memory items with filters
+- `chunk-items`: split memory items into searchable chunks
+- `embed-sync`: generate/store embeddings for chunks
+- `semantic-search`: search chunk embeddings by similarity
+- `search`: full-text search items
+- `checkpoints`: list latest checkpoints
+- `status`: update item status
+- `link`: create a typed relationship between items
+- `ref`: attach a file / symbol / commit / test / log / URL reference
+- `import-handoff`: parse a Markdown handoff into a checkpoint plus linked section items
+- `purge-imports`: safely delete imported handoff records by `source_kind`
+- `rename-project`: move every record from one project key to another, in one transaction
+
+## Database selection
+
+- `--db url`, accepted by every command, wins.
+- Otherwise `MEMORY_DATABASE_URL`.
+- Otherwise memoryctl stops with an error. It does not read `DATABASE_URL`: that usually points at your application's
+  database, and `init` would create the `ops_memory` schema there.
+
+## Example
+
+```bash
+export MEMORY_DATABASE_URL=postgres://memory:memory@localhost:5433/memory
+memoryctl init
+memoryctl context --project acme-api --query "rate limiting"
+memoryctl context --project acme-api --query "rate limiting" --full
+memoryctl checkpoint \
+  --project acme-api \
+  --title "Rate limiter: token bucket in place, load test blocked"
+memoryctl decision \
+  --project acme-api \
+  --title "Use a token bucket per API key" \
+  --body "Fixed windows let clients burst at window edges; a token bucket smooths that."
+memoryctl blocker \
+  --project acme-api \
+  --title "Staging Redis is shared with another team"
+memoryctl task \
+  --project acme-api \
+  --title "Add a 429 response test for the bulk endpoint"
+memoryctl add \
+  --project acme-api \
+  --type note \
+  --title "Load test numbers before the refactor" \
+  --status active \
+  --tags perf,redis \
+  --area rate-limiting
+memoryctl search --project acme-api --query "token bucket"
+memoryctl chunk-items --project acme-api
+memoryctl embed-sync --project acme-api --provider hash
+memoryctl semantic-search --project acme-api --query "burst traffic" --provider hash
+memoryctl import-handoff \
+  --project acme-api \
+  --file docs/HANDOFF.md \
+  --dry-run
+memoryctl purge-imports --project acme-api --yes
+memoryctl rename-project --from acme --to acme-api --yes
+```
+
+## Import behavior
+
+- creates one `checkpoint` for the imported handoff
+- creates one linked item per `##` / `###` section
+- skips empty container-only headings so shell sections do not become noisy memory items
+- attaches a file ref back to the source handoff for each imported item
+- records an `imported` event for the checkpoint and imported sections
+- supports `--dry-run` so you can inspect the plan before writing to PostgreSQL
+- classifies each section with rules: built-in generic ones by default, or your own with `--rules file.json`
+
+### Classification rules
+
+Section rules match the section **heading**; the first match sets the item type, status and tags. A section that
+matches no rule becomes an `active` note. Content rules match the heading **and body**; every match adds its tags, and
+the first match that names an `area` or `platform` sets it. Matching ignores case and must start at a word boundary
+(`decision` matches "Decisions"; `done` does not match "abandoned").
+
+The built-in rules only look at headings: decision(s), blocker/blocked, implemented/done/shipped/completed, to
+test/test next/to verify/verification, next step/todo/to do/follow-up, current state/current status/status. They
+infer no tags, area or platform from content. A rules file replaces them entirely:
+
+```json
+{
+  "sections": [
+    { "match": ["decision"], "type": "decision", "status": "verified", "tags": ["decision"] },
+    { "match": ["risk", "open question"], "type": "issue", "status": "watching" },
+    { "match": ["next step", "todo"], "type": "task", "status": "proposed" }
+  ],
+  "content": [
+    { "match": ["redis", "cache"], "tags": ["caching"], "area": "caching" },
+    { "match": ["oauth", "login", "session token"], "tags": ["auth"], "area": "auth" },
+    { "match": ["ios"], "platform": "ios" }
+  ]
+}
+```
+
+`type` and `status` must be values the schema allows (see the `CHECK` constraints in `schema/schema.sql`); the file is
+validated before anything is written.
+
+## Embeddings workflow
+
+- run `chunk-items` first to populate `ops_memory.memory_chunks`
+- run `embed-sync` to attach embeddings to those chunks
+- run `semantic-search` to retrieve similar chunks by cosine similarity
+- embeddings are stored in PostgreSQL even without `pgvector`
+- `vector-init` is optional acceleration, not required for the workflow to work
+
+### Providers
+
+- `hash` (default): built in, offline, 1536 dimensions. It hashes words, so it finds shared vocabulary, not meaning.
+  Use it to try the pipeline and in tests.
+- `command`: runs any local command you give it (`--command` or `MEMORY_EMBEDDING_COMMAND`) through `sh -lc`. This is
+  how you plug in a real model. memoryctl ships none and calls no external API.
+
+### `command` provider contract
+
+- memoryctl writes JSON to the command's stdin: `{"model":"<--model value>","dimensions":<n>,"texts":["...", "..."]}`.
+  `dimensions` is 0 unless `MEMORY_EMBEDDING_DIMENSIONS` is set.
+- The command writes JSON to stdout: `{"vectors":[[...], [...]]}`, one vector per text, in the same order.
+- Vectors in one batch must all have the same length. Any length works; set `MEMORY_EMBEDDING_DIMENSIONS` to reject
+  others. memoryctl normalizes them.
+- Use the same `--provider`, `--command` and `--model` for `embed-sync` and `semantic-search`: vectors from different
+  models are not comparable.
+- If you ran `vector-init`, the model must produce 1536-dimensional vectors (see `schema/README.md`).
+
+### Example: a local sentence-transformers model
+
+A minimal embedder script, here with `intfloat/multilingual-e5-small` (384 dimensions, runs on CPU). Any model
+`sentence-transformers` can load works the same way.
+
+```python
+#!/usr/bin/env python3
+# embed.py: pip install sentence-transformers
+import json, sys
+from sentence_transformers import SentenceTransformer
+
+request = json.load(sys.stdin)
+model = SentenceTransformer("intfloat/multilingual-e5-small")
+# e5 models expect a "query: " or "passage: " prefix. memoryctl does not say which a text is,
+# so this uses "query: " for both sides, which e5 documents for symmetric tasks.
+texts = ["query: " + t for t in request["texts"]]
+vectors = model.encode(texts, normalize_embeddings=True).tolist()
+json.dump({"vectors": vectors}, sys.stdout)
+```
+
+```bash
+export MEMORY_EMBEDDING_COMMAND="python3 /path/to/embed.py"
+memoryctl chunk-items --project acme-api
+memoryctl embed-sync --project acme-api --provider command --model e5-small
+memoryctl semantic-search --project acme-api --provider command --model e5-small --query "burst traffic"
+```
+
+The script loads the model on every call, which costs a few seconds. For many calls, run the model in a small local
+HTTP server and make the command a `curl` to it.
+
+## Daily workflow
+
+- use `context` at the start of a work session
+- use `checkpoint` once at the end of a session that produced durable progress (state, blockers, next step)
+- use `decision` when something becomes a durable rule or direction
+- use `blocker` for active risks or unresolved constraints
+- use `task` for concrete next actions
+- use `note` for smaller observations that do not deserve a stronger type
+- keep any handoff file small and let PostgreSQL hold the detailed memory
+
+## Context output
+
+- `context` is compact by default to keep token cost low for session bootstrap
+- use `context --full` only when you need full item bodies and metadata for deeper inspection
