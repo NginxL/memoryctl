@@ -92,7 +92,12 @@ func TestCLIUsage(t *testing.T) {
 		}
 	}
 
-	result := runCLI(t, nil)
+	result := runCLI(t, nil, "version")
+	if result.exitCode != 0 || !strings.HasPrefix(result.stdout, "memoryctl ") {
+		t.Errorf("version: exit %d, stdout %q", result.exitCode, result.stdout)
+	}
+
+	result = runCLI(t, nil)
 	if result.exitCode != 2 || !strings.Contains(result.stderr, "Usage:") {
 		t.Errorf("no args: exit %d, stderr %q", result.exitCode, result.stderr)
 	}

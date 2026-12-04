@@ -35,11 +35,13 @@ author wrote 799 items.
 
 ## Quickstart (5 minutes)
 
-You need Go 1.25+ and Docker (or any PostgreSQL 14+).
+You need PostgreSQL 14+; the compose file below runs one in Docker (Docker Desktop, Colima, OrbStack, ...).
 
 ```bash
-# 1. Install
+# 1. Install: download a binary for macOS, Linux or Windows from the releases page,
+#    https://github.com/nunseik/memoryctl/releases, or build it with Go 1.25+:
 go install github.com/nunseik/memoryctl/cmd/memoryctl@latest
+memoryctl version
 
 # 2. Start PostgreSQL (with pgvector available) on localhost:5433
 curl -fsSLO https://raw.githubusercontent.com/nunseik/memoryctl/main/docker-compose.yml

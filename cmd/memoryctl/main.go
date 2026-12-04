@@ -8,12 +8,27 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
 
 	projectmemory "github.com/nunseik/memoryctl/internal/memory"
 )
+
+// version is set at release build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+func versionString() string {
+	if version != "dev" {
+		return "memoryctl " + version
+	}
+	// go install records the module version.
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return "memoryctl " + info.Main.Version
+	}
+	return "memoryctl dev"
+}
 
 func main() {
 	log.SetFlags(0)
@@ -73,6 +88,9 @@ func main() {
 		err = runImportHandoff(ctx, args)
 	case "purge-imports":
 		err = runPurgeImports(ctx, args)
+	case "version", "--version":
+		fmt.Println(versionString())
+		return
 	case "help", "-h", "--help":
 		usage()
 		return
@@ -114,7 +132,7 @@ Usage:
   memoryctl import-handoff --project key --file path/to/handoff.md [--rules rules.json] [flags]
   memoryctl purge-imports --project key [--source-kind handoff_import] --yes
 
-Every command accepts --db url.
+Every command accepts --db url. "memoryctl version" prints the version.
 
 Environment:
   MEMORY_DATABASE_URL          PostgreSQL URL, used when --db is not given (one of the two is required)
